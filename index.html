@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FileFurr — encrypted file transfer</title>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600&family=Sora:wght@700&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#f5f5f7;--sub:#b4b4bc;--glass:rgba(40,40,52,.55);--edge:rgba(255,255,255,.16);--go:#0a74e8;--bg:#08080d;--a:#123a78;--b:#45206b;color-scheme:dark}
+:root[data-theme=light]{--ink:#1d1d1f;--sub:#56565c;--glass:rgba(255,255,255,.55);--edge:rgba(255,255,255,.9);--go:#0071e3;--bg:#f2f4fa;--a:#a8d4ff;--b:#e3c6ff;color-scheme:light}
+#theme{position:fixed;top:1rem;right:1rem;padding:.45rem 1rem;font-size:.85rem}
+#qr{width:192px;margin:0 auto 1rem;padding:12px;background:#fff;border-radius:18px}
+#qr img,#qr canvas{max-width:100%}
+body{margin:0;min-height:100vh;color:var(--ink);font:16px/1.5 "Plus Jakarta Sans",system-ui,sans-serif;background:radial-gradient(circle at 10% 10%,var(--a),transparent 55%),radial-gradient(circle at 90% 70%,var(--b),transparent 55%),var(--bg) fixed}
+main{max-width:34rem;margin:auto;padding:3rem 1.25rem;text-align:center}
+h1{font-family:Sora,system-ui,sans-serif;font-size:3.2rem;margin:0;letter-spacing:-.045em;line-height:1.1}
+p{color:var(--sub)}
+#share,#drop,li{background:var(--glass);border:1px solid var(--edge);border-radius:24px;backdrop-filter:blur(24px) saturate(180%);-webkit-backdrop-filter:blur(24px) saturate(180%);box-shadow:inset 0 1px 0 var(--edge),0 12px 36px rgba(20,30,80,.14)}
+#share{padding:1rem 1.25rem 1.25rem}
+#link{box-sizing:border-box;width:100%;font:inherit;color:var(--ink);background:var(--glass);border:1px solid var(--edge);border-radius:14px;padding:.75rem 1rem;margin-bottom:.75rem}
+button{font:inherit;font-weight:600;color:#fff;border:0;border-radius:99px;padding:.75rem 1.6rem;cursor:pointer;background:linear-gradient(rgba(255,255,255,.22),transparent),var(--go);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 16px rgba(0,113,227,.3)}
+button:active{transform:scale(.97)}
+#drop{display:block;padding:3.5rem 1rem;cursor:pointer;font-weight:600}
+#drop:focus-visible,button:focus-visible{outline:3px solid var(--go);outline-offset:3px}
+ul{padding:0}
+li{list-style:none;padding:1rem;margin:.75rem 0;text-align:left;overflow-wrap:anywhere;border-radius:18px}
+progress{width:100%;height:8px;accent-color:var(--go)}
+a{color:var(--ink);font-weight:600}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<button id="theme" type="button">Light mode</button>
+<main>
+<h1>FileFurr</h1>
+<p>Send files directly between your devices, end-to-end encrypted.</p>
+<p id="status" role="status">Starting…</p>
+<section id="share" hidden>
+  <p>Scan the QR code or open the link on your other devices. Anyone with it can join.</p>
+  <div id="qr"></div>
+  <input id="link" readonly>
+  <button id="copy">Copy link</button>
+</section>
+<section id="send" hidden>
+  <label id="drop" tabindex="0">Drop files here or click to choose<input id="pick" type="file" multiple hidden></label>
+</section>
+<ul id="list"></ul>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const CHUNK = 60000;
+const b64 = u => btoa(String.fromCharCode(...u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const status = t => $('status').textContent = t;
+let key, count = 0;
+const peers = new Set();
+const sendAll = (files, except) => peers.forEach(p => p !== except && p.queue(files));
+function refresh() {
+  $('send').hidden = !peers.size;
+  status(peers.size ? 'Connected devices: ' + peers.size : 'No device connected. Waiting…');
+}
+
+function row(name) {
+  const li = document.createElement('li'), p = document.createElement('progress'), s = document.createElement('div');
+  s.textContent = name; p.max = 1; p.value = 0;
+  li.append(s, p); $('list').prepend(li);
+  return { li, p, s };
+}
+
+function setup(conn, isHost) {
+  const me = isHost ? 'H' : 'G', them = isHost ? 'G' : 'H';
+  let out = 0, inn = 0, incoming = null, ready = false;
+  let recvChain = Promise.resolve(), sendChain = Promise.resolve();
+
+  // Every message is AES-GCM encrypted; direction and sequence number are verified
+  async function send(type, data = new Uint8Array()) {
+    const plain = new Uint8Array(data.length + 1);
+    plain[0] = type; plain.set(data, 1);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+      { name:'AES-GCM', iv, additionalData: enc.encode(me + out++) }, key, plain));
+    const msg = new Uint8Array(12 + ct.length);
+    msg.set(iv); msg.set(ct, 12);
+    const dc = conn.dataChannel;
+    while (dc.bufferedAmount > 8e6) await new Promise(r => setTimeout(r, 20));
+    if (dc.readyState !== 'open') throw new Error('closed');
+    conn.send(msg.buffer);
+  }
+
+  async function receive(raw) {
+    const m = new Uint8Array(raw);
+    const plain = new Uint8Array(await crypto.subtle.decrypt(
+      { name:'AES-GCM', iv: m.slice(0,12), additionalData: enc.encode(them + inn++) }, key, m.slice(12)));
+    const type = plain[0], body = plain.subarray(1);
+    if (type === 3) {               // hello: the other side has the right key
+      ready = true; peers.add(api);
+      refresh();
+    } else if (!ready) {
+      conn.close();
+    } else if (type === 0) {
+      const meta = JSON.parse(dec.decode(body));
+      incoming = { ...meta, got: 0, parts: [], ui: row('Receiving: ' + meta.name) };
+    } else if (type === 1) {
+      incoming.parts.push(body); incoming.got += body.length;
+      incoming.ui.p.value = incoming.got / (incoming.size || 1);
+    } else if (type === 2) {
+      const f = incoming;
+      if (f.got !== f.size) { f.ui.s.textContent = 'Incomplete file, please send again: ' + f.name; return; }
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(f.parts));
+      a.download = f.name; a.textContent = 'Save: ' + f.name;
+      f.ui.s.replaceChildren(a); f.ui.p.value = 1; if (isHost) sendAll([new File(f.parts, f.name)], api); // forward to the other devices
+      f.parts = null;
+    }
+  }
+
+  async function sendFile(file) {
+    const ui = row('Sending to device ' + id + ': ' + file.name);
+    try {
+      await send(0, enc.encode(JSON.stringify({ name: file.name, size: file.size })));
+      for (let o = 0; o < file.size; o += CHUNK) {
+        await send(1, new Uint8Array(await file.slice(o, o + CHUNK).arrayBuffer()));
+        ui.p.value = Math.min(1, (o + CHUNK) / file.size);
+      }
+      await send(2);
+      ui.p.value = 1; ui.s.textContent = 'Sent: ' + file.name;
+    } catch { ui.s.textContent = 'Not sent, check the connection: ' + file.name; }
+  }
+
+  const id = ++count;
+  const api = { queue: files => [...files].forEach(f => sendChain = sendChain.then(() => sendFile(f))) };
+
+  conn.on('open', () => send(3));
+  conn.on('data', d => recvChain = recvChain.then(() => receive(d)).catch(() => conn.close()));
+  conn.on('close', () => {
+    if (!peers.delete(api)) return;
+    refresh();
+    if (!isHost) status('Connection lost. Reload this page to reconnect.');
+  });
+}
+
+async function start() {
+  if (!window.crypto?.subtle) return status('Open this page over HTTPS or localhost.');
+  const [hostId, secret] = location.hash.slice(1).split('.');
+  const isHost = !secret;
+  const raw = isHost ? crypto.getRandomValues(new Uint8Array(32)) : unb64(secret);
+  key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt','decrypt']);
+  const peer = new Peer();
+  const opts = { serialization: 'raw', reliable: true };
+  peer.on('open', id => {
+    if (isHost) {
+      $('link').value = location.href.split('#')[0] + '#' + id + '.' + b64(raw);
+      new QRCode($('qr'), { text: $('link').value, width: 192, height: 192, correctLevel: QRCode.CorrectLevel.M });
+      $('share').hidden = false; status('Waiting for your other device…');
+    } else {
+      status('Connecting…');
+      setup(peer.connect(hostId, opts), false);
+    }
+  });
+  if (isHost) peer.on('connection', c => setup(c, true));
+  peer.on('error', e => status('Connection error (' + e.type + '). Reload the page and try again.'));
+}
+
+$('copy').onclick = () => navigator.clipboard.writeText($('link').value).then(() => $('copy').textContent = 'Link copied');
+$('drop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('pick').click(); } };
+$('pick').onchange = e => { sendAll([...e.target.files]); e.target.value = ''; };
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); sendAll([...e.dataTransfer.files]); });
+function theme(t) {
+  document.documentElement.dataset.theme = t;
+  $('theme').textContent = t === 'light' ? 'Dark mode' : 'Light mode';
+  try { localStorage.setItem('theme', t); } catch {}
+}
+try { theme(localStorage.getItem('theme') || 'dark'); } catch { theme('dark'); }
+$('theme').onclick = () => theme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+start();
+</script>
+</body>
+</html>
