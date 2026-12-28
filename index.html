@@ -33,6 +33,12 @@ a{color:var(--ink);font-weight:600}
 .pre audio{width:100%}
 .pre pre{white-space:pre-wrap;max-height:160px;overflow:auto;font-size:.8rem;background:var(--glass);padding:.6rem;border-radius:10px}
 .by{color:var(--sub);font-size:.9rem}
+.pre canvas{max-width:100%;border-radius:10px;display:block;margin:.5rem 0}
+.pre iframe{width:100%;height:260px;border:0;border-radius:10px;background:#fff}
+.pre table{display:block;overflow:auto;max-height:220px;border-collapse:collapse;font-size:.8rem}
+.pre td{border:1px solid var(--edge);padding:.2rem .5rem;white-space:nowrap}
+.icon{text-align:center;padding:.5rem;color:var(--sub)}.icon div{font-size:3.5rem;line-height:1.3}
+.request{background:var(--glass);border:1px solid var(--edge);border-radius:20px;padding:0 1rem 1rem;margin-bottom:1rem}.request button{margin:0 .4rem}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -42,7 +48,9 @@ a{color:var(--ink);font-weight:600}
 <h1>FileFurr</h1>
 <p>Send files directly between your devices, end-to-end encrypted.</p>
 <input id="name" maxlength="24" aria-label="Your name" placeholder="Your name">
-<p id="status" role="status">Starting…</p>
+<p><button id="join" type="button">Continue</button></p>
+<p id="status" role="status">Enter your name to continue</p>
+<div id="requests"></div>
 <section id="share" hidden>
   <p>Scan the QR code or open the link on your other devices. Anyone with it can join.</p>
   <div id="qr"></div>
@@ -101,17 +109,100 @@ function downloaded(id, name) {
   c.who.add(name);
   c.dl.textContent = 'Downloaded by ' + [...c.who].join(', ');
 }
+// Preview libraries are downloaded only when a matching file shows up
+const CDN = 'https://cdnjs.cloudflare.com/ajax/libs/';
+const LIB = {
+  pdf: CDN + 'pdf.js/3.11.174/pdf.min.js',
+  docx: 'https://cdn.jsdelivr.net/npm/mammoth@1.11.0/mammoth.browser.min.js',
+  xlsx: 'https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js',
+  zip: CDN + 'jszip/3.10.1/jszip.min.js',
+  heic: CDN + 'heic2any/0.0.4/heic2any.min.js'
+};
+const loading = {};
+const load = url => loading[url] ||= new Promise((ok, fail) => {
+  const s = document.createElement('script');
+  s.src = url; s.onload = ok;
+  s.onerror = () => { delete loading[url]; s.remove(); fail(new Error('load')); };
+  document.head.append(s);
+});
+const make = (tag, text) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; return e; };
+
+// Shown whenever a file can't be previewed
+const ICONS = [['📕','pdf'], ['📝','doc docx odt rtf txt md'], ['📊','xls xlsx xlsm ods csv'], ['📽️','ppt pptx odp'],
+  ['🗜️','zip rar 7z tar gz'], ['🖼️','jpg jpeg png gif webp heic heif psd ai tif tiff raw'], ['🎬','mp4 mkv avi mov webm m4v'],
+  ['🎵','mp3 wav ogg m4a flac aac opus'], ['📱','apk ipa'], ['💻','exe msi dmg iso jar js py java html css json'], ['📚','epub mobi']];
+function icon(meta, note) {
+  const ext = String(meta.name).includes('.') ? String(meta.name).split('.').pop().toLowerCase() : '';
+  const d = make('div'), big = make('div', (ICONS.find(i => i[1].split(' ').includes(ext)) || ['📄'])[0]);
+  d.className = 'icon'; big.setAttribute('aria-hidden', 'true');
+  d.append(big, make('small', (ext.slice(0, 8).toUpperCase() || 'FILE') + ' · ' + (meta.size < 1048576 ? Math.ceil(meta.size / 1024) + ' KB' : (meta.size / 1048576).toFixed(1) + ' MB') + (note ? ' · ' + note : '')));
+  return d;
+}
+
 async function preview(box, blob, meta) {
-  const kind = String(meta.mime).split('/')[0];
-  if (['image', 'video', 'audio'].includes(kind)) {
-    const m = document.createElement(kind === 'image' ? 'img' : kind);
-    m.src = URL.createObjectURL(new Blob([blob], { type: meta.mime }));
-    if (kind === 'image') m.alt = meta.name; else m.controls = true;
+  const ext = String(meta.name).split('.').pop().toLowerCase(), mime = String(meta.mime);
+  box.replaceChildren(icon(meta));
+  const media = (tag, data, type) => {
+    const m = make(tag); m.src = URL.createObjectURL(new Blob([data], { type }));
+    if (tag === 'img') m.alt = meta.name; else m.controls = true;
+    m.onerror = () => box.replaceChildren(icon(meta, 'download to open'));
     box.replaceChildren(m);
-  } else if (kind === 'text' || /\.(txt|md|csv|json|log)$/i.test(meta.name)) {
-    const t = document.createElement('pre');
-    t.textContent = (await blob.slice(0, 1000).text());
-    box.replaceChildren(t);
+  };
+  try {
+    if (/^hei[cf]$/.test(ext)) {
+      if (blob.size > 25e6) throw new Error('big');
+      await load(LIB.heic);
+      media('img', await heic2any({ blob, toType: 'image/jpeg', quality: .7 }), 'image/jpeg');
+    } else if (/^(image|video|audio)\//.test(mime)) {
+      media(mime.startsWith('image') ? 'img' : mime.split('/')[0], blob, mime);
+    } else if (/^(mp4|webm|mov|mkv|m4v)$/.test(ext)) { media('video', blob, '');
+    } else if (/^(mp3|wav|ogg|m4a|flac|aac|opus)$/.test(ext)) { media('audio', blob, '');
+    } else if (blob.size > 25e6) { throw new Error('big');
+    } else if (ext === 'pdf') {
+      await load(LIB.pdf);
+      pdfjsLib.GlobalWorkerOptions.workerSrc = CDN + 'pdf.js/3.11.174/pdf.worker.min.js';
+      const pdf = await pdfjsLib.getDocument({ data: await blob.arrayBuffer(), isEvalSupported: false }).promise;
+      const page = await pdf.getPage(1), view = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: 600 / view.width }), c = make('canvas');
+      c.width = viewport.width; c.height = viewport.height;
+      await page.render({ canvasContext: c.getContext('2d'), viewport }).promise;
+      box.replaceChildren(c, make('small', 'Page 1 of ' + pdf.numPages));
+    } else if (ext === 'docx') {
+      await load(LIB.docx);
+      const r = await mammoth.convertToHtml({ arrayBuffer: await blob.arrayBuffer() });
+      const f = make('iframe'); f.sandbox = ''; f.title = meta.name; // no scripts can run inside
+      f.srcdoc = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'"><style>body{font:14px sans-serif;background:#fff;color:#111}img{max-width:100%}</style>' + r.value;
+      box.replaceChildren(f);
+    } else if (/^(xlsx|xls|xlsm|ods)$/.test(ext)) {
+      await load(LIB.xlsx);
+      const wb = XLSX.read(await blob.arrayBuffer(), { sheetRows: 30 });
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' });
+      const table = make('table');
+      rows.forEach(r => { const tr = table.insertRow(); r.slice(0, 15).forEach(v => tr.insertCell().textContent = v); });
+      box.replaceChildren(table);
+    } else if (/^(zip|apk|jar|pptx|odt|odp|epub)$/.test(ext)) {
+      await load(LIB.zip);
+      const zip = await JSZip.loadAsync(blob), names = Object.keys(zip.files);
+      let text = names.slice(0, 100).join('\n') + (names.length > 100 ? '\n… ' + names.length + ' items in total' : '');
+      const xml = ext === 'pptx' ? names.filter(n => /^ppt\/slides\/slide\d+\.xml$/.test(n)).sort((x, y) => x.match(/\d+/) - y.match(/\d+/))
+        : /^od[tp]$/.test(ext) ? ['content.xml'] : [];
+      if (xml.length) {
+        const parts = [];
+        for (const n of xml.slice(0, 20)) {
+          const doc = new DOMParser().parseFromString(await zip.file(n).async('string'), 'text/xml');
+          parts.push([...doc.getElementsByTagName(ext === 'pptx' ? 'a:t' : 'text:p')].map(t => t.textContent).join('\n'));
+        }
+        text = parts.join('\n\n— — —\n\n').slice(0, 3000);
+      }
+      box.replaceChildren(make('pre', text));
+    } else {
+      const head = await blob.slice(0, 2000).text();
+      box.replaceChildren(head.includes('\0')
+        ? icon(meta)
+        : make('pre', head));
+    }
+  } catch (e) {
+    box.replaceChildren(icon(meta, e.message === 'big' ? 'large file, preview skipped' : 'download to open'));
   }
 }
 
@@ -147,10 +238,13 @@ function setup(conn, isHost) {
       { name:'AES-GCM', iv: m.slice(0,12), additionalData: enc.encode(them + inn++) }, key, m.slice(12)));
     const type = plain[0], body = plain.subarray(1);
     const data = () => JSON.parse(dec.decode(body));
-    if (type === 3) {               // hello / name change
-      ready = true; peers.add(api);
+    if (type === 3) {               // join request, approval or name change
       api.name = clean(data().name);
+      if (isHost && !ready) return ask();
+      ready = true; peers.add(api);
       refresh(isHost);
+    } else if (type === 6 && !isHost) {
+      status('The host did not allow you in.'); denied = true; conn.close();
     } else if (!ready) {
       conn.close();
     } else if (type === 0) {
@@ -195,10 +289,28 @@ function setup(conn, isHost) {
 
   const api = { name: '', send, queue: (meta, file) => sendChain = sendChain.then(() => sendFile(meta, file)) };
 
-  conn.on('open', () => send(3, json({ name: myName })));
+  // the host decides who gets in
+  let request = null, denied = false;
+  function ask() {
+    if (request) { request.firstChild.textContent = api.name + ' wants to join'; return; }
+    request = make('div'); request.className = 'request';
+    const yes = make('button', 'Allow'), no = make('button', 'Deny');
+    const done = () => { request.remove(); };
+    yes.onclick = () => { done(); ready = true; send(3, json({ name: myName })).catch(() => {}); peers.add(api); refresh(true); };
+    no.onclick = () => { done(); send(6, json({})).catch(() => {}); setTimeout(() => conn.close(), 1500); };
+    request.append(make('p', api.name + ' wants to join'), yes, no);
+    $('requests').append(request);
+  }
+  conn.on('open', () => {
+    if (isHost) return;
+    status('Waiting for the host to allow you…');
+    send(3, json({ name: myName }));
+  });
   conn.on('data', d => recvChain = recvChain.then(() => receive(d)).catch(() => conn.close()));
   conn.on('close', () => {
-    if (!peers.delete(api)) return;
+    request?.remove();
+    if (denied) return;
+    if (!peers.delete(api)) { if (!isHost) status('Could not join. Reload to try again.'); return; }
     refresh(isHost);
     if (!isHost) { showUsers([]); status('Connection lost. Reload this page to reconnect.'); }
   });
@@ -214,8 +326,7 @@ function share(files) {
 }
 let isHostPage = false;
 try { myName = localStorage.getItem('name'); } catch {}
-myName = clean(myName || 'User ' + Math.floor(10 + Math.random() * 90));
-$('name').value = myName;
+$('name').value = myName || '';
 $('name').onchange = () => {
   myName = $('name').value = clean($('name').value);
   try { localStorage.setItem('name', myName); } catch {}
@@ -258,7 +369,14 @@ function theme(t) {
 }
 try { theme(localStorage.getItem('theme') || 'dark'); } catch { theme('dark'); }
 $('theme').onclick = () => theme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
-start();
+$('join').onclick = () => {
+  if (!$('name').value.trim()) return $('name').focus();
+  $('name').onchange();
+  $('join').hidden = true;
+  status('Starting…');
+  start();
+};
+$('name').onkeydown = e => { if (e.key === 'Enter' && !$('join').hidden) $('join').click(); };
 </script>
 </body>
 </html>
