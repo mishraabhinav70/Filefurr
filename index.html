@@ -26,6 +26,13 @@ ul{padding:0}
 li{list-style:none;padding:1rem;margin:.75rem 0;text-align:left;overflow-wrap:anywhere;border-radius:18px}
 progress{width:100%;height:8px;accent-color:var(--go)}
 a{color:var(--ink);font-weight:600}
+#name{box-sizing:border-box;font:inherit;text-align:center;color:var(--ink);background:var(--glass);border:1px solid var(--edge);border-radius:99px;padding:.6rem 1rem;width:100%;max-width:18rem}
+#users{display:flex;flex-wrap:wrap;gap:.5rem;justify-content:center;margin:0 0 1rem}
+#users span{background:var(--glass);border:1px solid var(--edge);border-radius:99px;padding:.3rem .9rem}
+.pre img,.pre video{display:block;max-width:100%;max-height:260px;margin:.5rem 0;border-radius:12px}
+.pre audio{width:100%}
+.pre pre{white-space:pre-wrap;max-height:160px;overflow:auto;font-size:.8rem;background:var(--glass);padding:.6rem;border-radius:10px}
+.by{color:var(--sub);font-size:.9rem}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -34,6 +41,7 @@ a{color:var(--ink);font-weight:600}
 <main>
 <h1>FileFurr</h1>
 <p>Send files directly between your devices, end-to-end encrypted.</p>
+<input id="name" maxlength="24" aria-label="Your name" placeholder="Your name">
 <p id="status" role="status">Starting…</p>
 <section id="share" hidden>
   <p>Scan the QR code or open the link on your other devices. Anyone with it can join.</p>
@@ -44,6 +52,7 @@ a{color:var(--ink);font-weight:600}
 <section id="send" hidden>
   <label id="drop" tabindex="0">Drop files here or click to choose<input id="pick" type="file" multiple hidden></label>
 </section>
+<div id="users"></div>
 <ul id="list"></ul>
 </main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
@@ -55,28 +64,64 @@ const CHUNK = 60000;
 const b64 = u => btoa(String.fromCharCode(...u)).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
 const unb64 = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
 const status = t => $('status').textContent = t;
-let key, count = 0;
-const peers = new Set();
-const sendAll = (files, except) => peers.forEach(p => p !== except && p.queue(files));
-function refresh() {
+let key, myName;
+const peers = new Set(), cards = new Map();
+const clean = n => String(n || '').trim().slice(0, 24) || 'Guest';
+const json = o => enc.encode(JSON.stringify(o));
+const sendAll = (meta, file, except) => peers.forEach(p => p !== except && p.queue(meta, file));
+const tell = (type, obj, except) => peers.forEach(p => p !== except && p.send(type, json(obj)).catch(() => {}));
+
+function showUsers(names) {
+  $('users').replaceChildren(...names.map(n => { const s = document.createElement('span'); s.textContent = '● ' + n; return s; }));
+}
+function refresh(isHost) {
   $('send').hidden = !peers.size;
-  status(peers.size ? 'Connected devices: ' + peers.size : 'No device connected. Waiting…');
+  status(peers.size ? 'Connected' : 'No device connected. Waiting…');
+  if (!isHost) return;
+  const names = [myName + ' (host)', ...[...peers].map(p => p.name)];
+  showUsers(peers.size ? names : []);
+  tell(4, names);
 }
 
-function row(name) {
-  const li = document.createElement('li'), p = document.createElement('progress'), s = document.createElement('div');
-  s.textContent = name; p.max = 1; p.value = 0;
-  li.append(s, p); $('list').prepend(li);
-  return { li, p, s };
+function card(meta) {
+  if (cards.has(meta.id)) return cards.get(meta.id);
+  const el = tag => document.createElement(tag);
+  const li = el('li'), title = el('div'), by = el('div'), p = el('progress'), pre = el('div'), act = el('div'), dl = el('div');
+  title.textContent = meta.name; by.textContent = 'Uploaded by ' + meta.from;
+  by.className = dl.className = 'by'; pre.className = 'pre';
+  p.max = 1; p.value = 0;
+  li.append(title, by, p, pre, act, dl); $('list').prepend(li);
+  const c = { p, pre, act, dl, who: new Set() };
+  cards.set(meta.id, c);
+  return c;
+}
+function downloaded(id, name) {
+  const c = cards.get(id);
+  if (!c) return;
+  c.who.add(name);
+  c.dl.textContent = 'Downloaded by ' + [...c.who].join(', ');
+}
+async function preview(box, blob, meta) {
+  const kind = String(meta.mime).split('/')[0];
+  if (['image', 'video', 'audio'].includes(kind)) {
+    const m = document.createElement(kind === 'image' ? 'img' : kind);
+    m.src = URL.createObjectURL(new Blob([blob], { type: meta.mime }));
+    if (kind === 'image') m.alt = meta.name; else m.controls = true;
+    box.replaceChildren(m);
+  } else if (kind === 'text' || /\.(txt|md|csv|json|log)$/i.test(meta.name)) {
+    const t = document.createElement('pre');
+    t.textContent = (await blob.slice(0, 1000).text());
+    box.replaceChildren(t);
+  }
 }
 
 function setup(conn, isHost) {
   const me = isHost ? 'H' : 'G', them = isHost ? 'G' : 'H';
   let out = 0, inn = 0, incoming = null, ready = false;
-  let recvChain = Promise.resolve(), sendChain = Promise.resolve();
+  let recvChain = Promise.resolve(), sendChain = Promise.resolve(), lock = Promise.resolve();
 
   // Every message is AES-GCM encrypted; direction and sequence number are verified
-  async function send(type, data = new Uint8Array()) {
+  async function raw(type, data) {
     const plain = new Uint8Array(data.length + 1);
     plain[0] = type; plain.set(data, 1);
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -89,63 +134,100 @@ function setup(conn, isHost) {
     if (dc.readyState !== 'open') throw new Error('closed');
     conn.send(msg.buffer);
   }
+  // one message at a time, so sequence numbers stay in order
+  function send(type, data = new Uint8Array()) {
+    const done = lock.then(() => raw(type, data));
+    lock = done.catch(() => {});
+    return done;
+  }
 
-  async function receive(raw) {
-    const m = new Uint8Array(raw);
+  async function receive(buf) {
+    const m = new Uint8Array(buf);
     const plain = new Uint8Array(await crypto.subtle.decrypt(
       { name:'AES-GCM', iv: m.slice(0,12), additionalData: enc.encode(them + inn++) }, key, m.slice(12)));
     const type = plain[0], body = plain.subarray(1);
-    if (type === 3) {               // hello: the other side has the right key
+    const data = () => JSON.parse(dec.decode(body));
+    if (type === 3) {               // hello / name change
       ready = true; peers.add(api);
-      refresh();
+      api.name = clean(data().name);
+      refresh(isHost);
     } else if (!ready) {
       conn.close();
     } else if (type === 0) {
-      const meta = JSON.parse(dec.decode(body));
-      incoming = { ...meta, got: 0, parts: [], ui: row('Receiving: ' + meta.name) };
+      const meta = data();
+      if (isHost) meta.from = api.name;
+      incoming = { meta, got: 0, parts: [], c: card(meta) };
     } else if (type === 1) {
       incoming.parts.push(body); incoming.got += body.length;
-      incoming.ui.p.value = incoming.got / (incoming.size || 1);
+      incoming.c.p.value = incoming.got / (incoming.meta.size || 1);
     } else if (type === 2) {
-      const f = incoming;
-      if (f.got !== f.size) { f.ui.s.textContent = 'Incomplete file, please send again: ' + f.name; return; }
+      const { meta, parts, got, c } = incoming;
+      incoming = null;
+      if (got !== meta.size) { c.act.textContent = 'Incomplete file, please send again'; return; }
+      const file = new File(parts, meta.name);
       const a = document.createElement('a');
-      a.href = URL.createObjectURL(new Blob(f.parts));
-      a.download = f.name; a.textContent = 'Save: ' + f.name;
-      f.ui.s.replaceChildren(a); f.ui.p.value = 1; if (isHost) sendAll([new File(f.parts, f.name)], api); // forward to the other devices
-      f.parts = null;
+      a.href = URL.createObjectURL(file); a.download = meta.name; a.textContent = '⬇ Download';
+      a.onclick = () => { downloaded(meta.id, myName); tell(5, { id: meta.id, by: myName }); };
+      c.act.replaceChildren(a); c.p.hidden = true;
+      preview(c.pre, file, meta);
+      if (isHost) sendAll(meta, file, api); // forward to the other devices
+    } else if (type === 4 && !isHost) {
+      showUsers(data());
+    } else if (type === 5) {
+      const d = data();
+      if (isHost) { d.by = api.name; tell(5, d, api); }
+      downloaded(d.id, d.by);
     }
   }
 
-  async function sendFile(file) {
-    const ui = row('Sending to device ' + id + ': ' + file.name);
+  async function sendFile(meta, file) {
+    const c = card(meta);
     try {
-      await send(0, enc.encode(JSON.stringify({ name: file.name, size: file.size })));
+      await send(0, json(meta));
       for (let o = 0; o < file.size; o += CHUNK) {
         await send(1, new Uint8Array(await file.slice(o, o + CHUNK).arrayBuffer()));
-        ui.p.value = Math.min(1, (o + CHUNK) / file.size);
+        c.p.value = Math.min(1, (o + CHUNK) / file.size);
       }
       await send(2);
-      ui.p.value = 1; ui.s.textContent = 'Sent: ' + file.name;
-    } catch { ui.s.textContent = 'Not sent, check the connection: ' + file.name; }
+      c.p.hidden = true;
+    } catch { c.act.textContent = 'Not sent to ' + (api.name || 'a device') + ', check the connection'; }
   }
 
-  const id = ++count;
-  const api = { queue: files => [...files].forEach(f => sendChain = sendChain.then(() => sendFile(f))) };
+  const api = { name: '', send, queue: (meta, file) => sendChain = sendChain.then(() => sendFile(meta, file)) };
 
-  conn.on('open', () => send(3));
+  conn.on('open', () => send(3, json({ name: myName })));
   conn.on('data', d => recvChain = recvChain.then(() => receive(d)).catch(() => conn.close()));
   conn.on('close', () => {
     if (!peers.delete(api)) return;
-    refresh();
-    if (!isHost) status('Connection lost. Reload this page to reconnect.');
+    refresh(isHost);
+    if (!isHost) { showUsers([]); status('Connection lost. Reload this page to reconnect.'); }
   });
 }
+
+function share(files) {
+  if (!peers.size) return;
+  for (const file of files) {
+    const meta = { id: b64(crypto.getRandomValues(new Uint8Array(9))), name: file.name, size: file.size, mime: file.type, from: myName };
+    preview(card(meta).pre, file, meta);
+    sendAll(meta, file);
+  }
+}
+let isHostPage = false;
+try { myName = localStorage.getItem('name'); } catch {}
+myName = clean(myName || 'User ' + Math.floor(10 + Math.random() * 90));
+$('name').value = myName;
+$('name').onchange = () => {
+  myName = $('name').value = clean($('name').value);
+  try { localStorage.setItem('name', myName); } catch {}
+  tell(3, { name: myName });
+  if (isHostPage) refresh(true);
+};
 
 async function start() {
   if (!window.crypto?.subtle) return status('Open this page over HTTPS or localhost.');
   const [hostId, secret] = location.hash.slice(1).split('.');
   const isHost = !secret;
+  isHostPage = isHost;
   const raw = isHost ? crypto.getRandomValues(new Uint8Array(32)) : unb64(secret);
   key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt','decrypt']);
   const peer = new Peer();
@@ -166,9 +248,9 @@ async function start() {
 
 $('copy').onclick = () => navigator.clipboard.writeText($('link').value).then(() => $('copy').textContent = 'Link copied');
 $('drop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('pick').click(); } };
-$('pick').onchange = e => { sendAll([...e.target.files]); e.target.value = ''; };
+$('pick').onchange = e => { share([...e.target.files]); e.target.value = ''; };
 addEventListener('dragover', e => e.preventDefault());
-addEventListener('drop', e => { e.preventDefault(); sendAll([...e.dataTransfer.files]); });
+addEventListener('drop', e => { e.preventDefault(); share([...e.dataTransfer.files]); });
 function theme(t) {
   document.documentElement.dataset.theme = t;
   $('theme').textContent = t === 'light' ? 'Dark mode' : 'Light mode';
