@@ -492,7 +492,7 @@ const $ = id => document.getElementById(id);
 const enc = new TextEncoder(), dec = new TextDecoder();
 const CHUNK = 60000;
 const MAX_ID_FRAME = 64;
-const MAX_FILE_SIZE = 2 * 1024 ** 3; // 2 GiB per file
+const MAX_FILE_SIZE = 50 * 1024 ** 3; // 50 GiB per file; real limit is free storage
 const MAX_MEMORY_FILE = 250 * 1024 ** 2; // fallback when OPFS is unavailable
 const b64 = u => btoa(String.fromCharCode(...u)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
 const unb64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
@@ -999,7 +999,7 @@ function setup(conn, isHost) {
 function share(files) {
   if (!peers.size) return;
   for (const file of files) {
-    if (file.size > MAX_FILE_SIZE) { status('File too large. Maximum supported size is 2 GB.'); continue; }
+    if (file.size > MAX_FILE_SIZE) { status('File too large. Maximum supported size is 50 GB.'); continue; }
     const meta = {
       id: b64(crypto.getRandomValues(new Uint8Array(9))),
       name: safeFileName(file.name),
