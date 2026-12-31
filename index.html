@@ -878,7 +878,14 @@ function setup(conn, isHost) {
       meta.from = isHost ? clean(api.name) : clean(meta.from);
       let p = partial.get(meta.id);
       if (!p) {
-        const fileSink = await sink(meta);
+        let fileSink;
+        try { fileSink = await sink(meta); } catch (e) {
+          const q = await navigator.storage?.estimate?.().catch(() => null);
+          const reason = meta.name + ' (' + mb(meta.size) + ') cannot be saved on ' + myName + '’s device: ' + e.message +
+            (q ? '. Browser space free: ' + mb(Math.max(q.quota - q.usage, 0)) : '');
+          card(meta).act.textContent = reason; status(reason);
+          return send(9, json({ id: meta.id, reason }));
+        }
         p = { meta, got: 0, c: card(meta), sink: fileSink };
         partial.set(meta.id, p);
       } else if (p.meta.size !== meta.size || p.meta.name !== meta.name) {
@@ -922,8 +929,13 @@ function setup(conn, isHost) {
       downloaded(d.id, d.by);
     } else if (type === 8) {
       const d = data(); waiting.get(d.id)?.(d.offset);
+    } else if (type === 11) {
+      const d = data();
+      if (isHost) { if (d.t === 'dev') d.name = api.name; tell(11, d, api); }
+      window.onApp?.(d);
     } else if (type === 9) {
-      const { id } = data();
+      const { id, reason } = data();
+      if (reason) { status(String(reason).slice(0, 300)); const c = cards.get(id); if (c) c.dl.textContent = String(reason).slice(0, 300); }
       cancelled.add(id); jobs().delete(id); waiting.get(id)?.(-1); drop(id);
     } else if (type === 10) {
       jobs().delete(data().id);
@@ -997,7 +1009,7 @@ function setup(conn, isHost) {
 }
 
 function share(files) {
-  if (!peers.size) return;
+  if (!peers.size) { status('No device connected. Connect a device first, then choose the file.'); return; }
   for (const file of files) {
     if (file.size > MAX_FILE_SIZE) { status('File too large. Maximum supported size is 50 GB.'); continue; }
     const meta = {
@@ -1160,6 +1172,66 @@ header h1{font-size:clamp(2.2rem,4vw,3.2rem);margin-block:.3rem}
 
   const status = $('status'), dot = () => status.classList.toggle('on', status.textContent.startsWith('Connected'));
   new MutationObserver(dot).observe(status, { childList: true, characterData: true, subtree: true });
+})();
+</script>
+<style>
+#eco{display:flex;gap:.5rem;overflow-x:auto;grid-column:1/-1;padding:.25rem 0;max-width:100%;min-width:0}
+#eco button{flex:none;font-size:.82rem;padding:.45rem .9rem;border-radius:99px}
+#hub{width:min(32rem,92vw);border:1px solid var(--edge);border-radius:20px;background:var(--bg);color:var(--ink);padding:1.2rem}
+#hub textarea,#hub select{box-sizing:border-box;width:100%;font:inherit;background:var(--bg);color:var(--ink);border:1px solid var(--edge);border-radius:12px;padding:.6rem;margin-bottom:.6rem}
+</style>
+<dialog id="hub"></dialog>
+<script>
+(() => {
+  const id = b64(crypto.getRandomValues(new Uint8Array(6))), devices = new Map(), hub = $('hub');
+  let role = 'Personal', battery = null, pad = { text: '', at: 0 }, padBox = null, list = null;
+  const os = [['Android', /Android/], ['iOS', /iPhone|iPad/], ['Windows', /Windows/], ['macOS', /Mac/], ['Linux', /Linux/]].find(o => o[1].test(navigator.userAgent))?.[0] || 'Unknown';
+  const me = () => ({ t: 'dev', id, name: myName, os, role, battery: battery ? Math.round(battery.level * 100) : null });
+  navigator.getBattery?.().then(b => battery = b).catch(() => {});
+  function draw() {
+    if (!list) return;
+    const all = [me(), ...[...devices.values()].filter(d => Date.now() - d.seen < 40000)];
+    list.replaceChildren(...all.map(d => make('p', String(d.name).slice(0, 24) + ' · ' + String(d.os).slice(0, 10) + ' · ' + String(d.role).slice(0, 14) +
+      (typeof d.battery === 'number' ? ' · 🔋 ' + d.battery + '%' : '') + ' · Online')));
+  }
+  window.onApp = d => {
+    if (d.t === 'dev') devices.set(String(d.id), { ...d, seen: Date.now() });
+    if (d.t === 'pad' && d.at > pad.at) { pad = { text: String(d.text).slice(0, 20000), at: d.at }; if (padBox) padBox.value = pad.text; }
+    draw();
+  };
+  setInterval(() => { if (peers.size) { tell(11, me()); if (isHostPage && pad.at) tell(11, { t: 'pad', ...pad }); } draw(); }, 3000);
+
+  function panel(title, ...nodes) {
+    list = padBox = null;
+    const close = make('button', 'Close'); close.type = 'button'; close.onclick = () => hub.close();
+    hub.replaceChildren(make('h3', title), ...nodes, close); hub.showModal();
+  }
+  const note = (title, text) => () => panel(title, make('p', text));
+  const jump = elId => () => { const e = $(elId); if (e && e.offsetParent) { e.scrollIntoView({ behavior: 'smooth', block: 'center' }); e.focus(); } else panel('Not ready', make('p', 'Connect a device first.')); };
+  const items = [
+    ['📁 File Drop', jump('drop')], ['🔗 QR Pairing', jump('qr')],
+    ['📱 Devices', () => {
+      const pick = make('select'); pick.setAttribute('aria-label', 'This device’s role');
+      ['Personal', 'Work PC', 'Phone', 'Tablet', 'Presenter', 'Storage'].forEach(r => pick.add(new Option(r, r)));
+      pick.value = role; pick.onchange = () => { role = pick.value; tell(11, me()); draw(); };
+      const box = make('div'); panel('Devices', pick, box); list = box; draw();
+    }],
+    ['📝 Scratchpad', () => {
+      const t = make('textarea'); t.rows = 10; t.maxLength = 20000; t.value = pad.text; t.setAttribute('aria-label', 'Shared scratchpad');
+      t.oninput = () => { pad = { text: t.value, at: Date.now() }; tell(11, { t: 'pad', ...pad }); };
+      panel('Live Scratchpad', t); padBox = t;
+    }],
+    ['📋 Clipboard', jump('note')], ['↗ Handoff', jump('note')],
+    ['🖱 Trackpad · app', note('Trackpad & Keyboard', 'Needs a desktop app. A website cannot move another computer’s mouse or type on it.')],
+    ['⏯ Remote · soon', note('Media & Presentation Remote', 'Coming soon for media and slides opened inside FileFurr. Controlling other apps needs a desktop app.')],
+    ['🖥 Screen · soon', note('Second Screen', 'Coming soon: view a computer’s screen. Phone browsers generally cannot share their own screen.')],
+    ['📷 Webcam · soon', note('Camera', 'Live camera view is coming soon. Use “Take photo” to send documents now. A system webcam needs a desktop app.')],
+    ['🗄 Stash · soon', note('Shared Stash', 'Coming soon. Without cloud storage, stashed files stay on the device that holds them.')],
+    ['🔔 OTP · app', note('Notifications & OTP', 'Needs a native Android app. A website cannot read your notifications or SMS.')]
+  ];
+  const nav = make('nav'); nav.id = 'eco';
+  items.forEach(([label, fn]) => { const b = make('button', label); b.type = 'button'; b.onclick = fn; nav.append(b); });
+  document.querySelector('header').after(nav);
 })();
 </script>
 </body>
